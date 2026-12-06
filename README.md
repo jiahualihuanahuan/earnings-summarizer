@@ -86,8 +86,8 @@ Environment variables (see `.env.example`):
 | `OLLAMA_BASE_URL` | `http://192.168.86.35:11434` | Ollama server URL (native `/api/chat` and `/api/tags`; no `/v1` suffix) |
 | `OLLAMA_MODEL` | `qwen3.5:9b` | Ollama model name for summarization |
 | `OLLAMA_THINK` | `false` | When `false`, the Ollama request sends `think: false` to skip Qwen thinking for faster summaries |
-| `OLLAMA_NUM_CTX` | `262144` | Context window sent as `options.num_ctx` (the model maximum). Sized for the homelab Ollama server already running `OLLAMA_FLASH_ATTENTION=1` and `OLLAMA_KV_CACHE_TYPE=q4_0` (see "Context window sizing"). Trimmed to `(num_ctx - 2048) * 3` chars = 780,288 at the default. If `ollama ps` shows a CPU/GPU split, use `131072`. On f16 KV, use `65536` (safer) or at most `81920` |
-| `OLLAMA_TIMEOUT_S` | `600` | HTTP timeout in seconds for `/api/chat` (and the vLLM fallback). 300s is tight for a prompt near the 260k-token cap; 600s covers a pessimistic prefill estimate on a 10 GB RTX 3080 (see below) |
+| `OLLAMA_NUM_CTX` | `131072` | Context window sent as `options.num_ctx`. 262144 (the model maximum) was tried on the 10 GB card and spilled to the CPU; 131072 (~8.1 GiB at q4_0) is the default (see "Context window sizing"). Trimmed to `(num_ctx - 2048) * 3` chars = 387,072 at the default. Set the Ollama server's `OLLAMA_CONTEXT_LENGTH` to `131072` as well. On f16 KV, use `65536` (safer) or at most `81920` |
+| `OLLAMA_TIMEOUT_S` | `600` | HTTP timeout in seconds for `/api/chat` (and the vLLM fallback). Kept at 600s as a comfortable margin for a long 128k-token prefill on a 10 GB RTX 3080 (see below) |
 | `LLM_BASE_URL` | `http://192.168.86.35:8001/v1` | Base URL of the OpenAI-compatible vLLM server (used only when `USE_OLLAMA=false`) |
 | `LLM_API_KEY` | (empty) | Optional API key for vLLM. Leave empty unless the server requires one |
 | `LLM_MODEL` | `qwen3.5-9b` | vLLM served model name (used only when `USE_OLLAMA=false`) |
@@ -98,7 +98,7 @@ Environment variables (see `.env.example`):
 
 ## Context window sizing (`OLLAMA_NUM_CTX`)
 
-Default `262144` (the model's maximum) for `qwen3.5:9b` on a 10 GB GPU (RTX 3080). This repo's `docker-compose.yml` starts only the earnings app, not Ollama. The default is sized for the homelab Ollama server, which already runs with `OLLAMA_FLASH_ATTENTION=1` and `OLLAMA_KV_CACHE_TYPE=q4_0`. Quantized KV cache requires flash attention ([Ollama FAQ](https://docs.ollama.com/faq)).
+Default `131072` for `qwen3.5:9b` on a 10 GB GPU (RTX 3080), about 8.1 GiB at q4_0. This repo's `docker-compose.yml` starts only the earnings app, not Ollama. The default is sized for the homelab Ollama server, which already runs with `OLLAMA_FLASH_ATTENTION=1` and `OLLAMA_KV_CACHE_TYPE=q4_0`. Quantized KV cache requires flash attention ([Ollama FAQ](https://docs.ollama.com/faq)). The model maximum (`262144`, about 9.2 GiB at q4_0) was tried on this card and spilled to the CPU (heavy CPU use, a likely CPU/GPU split), so it is not the default.
 
 If you are setting up a new Ollama server, put the variables on that server (not in this app):
 
@@ -138,19 +138,21 @@ Totals from `fixed + overhead + KV(window, type)`:
 
 | Cache / window | KV size | Total | Notes |
 |----------------|---------|-------|-------|
-| q4_0, 131072 (128k) | 1.125 GiB | **8.103 GiB** | Comfortable (~1.4 GiB headroom vs ~9.5 GiB usable). Fallback if 262144 spills to CPU. |
-| q4_0, 262144 (256k, default) | 2.25 GiB | **9.228 GiB** | Borderline (~0.27 GiB headroom). Matches the ~9.2 GB estimate. |
+| q4_0, 131072 (128k, default) | 1.125 GiB | **8.103 GiB** | Comfortable (~1.4 GiB headroom vs ~9.5 GiB usable). Chosen after 256k spilled to the CPU. |
+| q4_0, 262144 (256k, model max) | 2.25 GiB | **9.228 GiB** | Borderline on paper (~0.27 GiB headroom). Tried on the 10 GB card and spilled to the CPU; do not use as the default. |
 | q8_0, 131072 | 2.125 GiB | **9.103 GiB** | Listed for comparison only (q8_0 is 34 B / 32 values = 17,408 B/token). Not a recommended change; the server already uses q4_0. |
 | f16, 81920 | 2.5 GiB | **9.478 GiB** | Tighter than 256k at q4_0. Only ~0.02 GiB vs 9.5 GiB usable, so 81920 is itself borderline on f16. **65536** (2.0 GiB KV → **8.978 GiB**) is the safer f16 cap. |
 | f16, 262144 | 4.0 GiB | 10.978 GiB | Does not fit. |
 
-If `ollama ps` shows a CPU/GPU split at 262144, set `OLLAMA_NUM_CTX=131072`. Confirm with `ollama ps` (`100% GPU`) and `nvidia-smi`.
+262144 was tried and spilled to the CPU, so the default is `131072`. Confirm a load with `ollama ps` (`100% GPU`) and `nvidia-smi`.
 
-The trim formula stays `(num_ctx − 2048) × 3` = 780,288 characters at the default, so a typical 50k-char transcript is sent whole. That cap is ~260k tokens of transcript.
+Set the Ollama server's `OLLAMA_CONTEXT_LENGTH` to `131072` as well (systemd `Environment=` or Docker `-e`), matching this app's `OLLAMA_NUM_CTX`. Other clients that omit `num_ctx` will then use the same window, and Ollama will not reload the model just because a different client asked for a different size.
+
+The trim formula stays `(num_ctx − 2048) × 3` = 387,072 characters at the default, so a typical 50k-char transcript is sent whole. That cap is ~129k tokens of transcript.
 
 ### HTTP timeout (`OLLAMA_TIMEOUT_S`)
 
-The previous 300 s client timeout is tight for a prompt near that cap. Prefill rate for a 9B hybrid (24 linear-attention + 8 full-attention) Q4 model on a 10 GB RTX 3080 is estimated at roughly 800–2000 tokens/s — this is an estimate, not a measured figure, and long-context full-attention layers get slower as the KV cache grows. At that range, 260k tokens of prefill take about 2–5.5 minutes, plus perhaps 1 minute of summary generation. Mid-range (~1000 tok/s) is already ~260 s of prefill, over 300 s once generation is included. The default is therefore **600 s**, which covers the slower end (~700–800 tok/s plus generation). Raise or lower `OLLAMA_TIMEOUT_S` after a real timing on the homelab.
+The HTTP timeout stays at **600 s** (`OLLAMA_TIMEOUT_S`). Prefill rate for a 9B hybrid (24 linear-attention + 8 full-attention) Q4 model on a 10 GB RTX 3080 is estimated at roughly 800–2000 tokens/s — this is an estimate, not a measured figure. At the 128k default, a worst-case ~129k-token prompt is about 1–3 minutes of prefill plus generation, so 600 s is a comfortable margin (it was also chosen to cover a 256k prefill). Raise or lower it after a real timing on the homelab.
 
 ## API Endpoints
 
@@ -174,7 +176,7 @@ The previous 300 s client timeout is tight for a prompt near that cap. Prefill r
 
 - Transcript availability depends on source publication speed. Seeking Alpha and Benzinga are typically fastest for large-cap names.
 - Summarization quality depends on the local model and transcript length.
-- The Ollama client requests `num_ctx` from `OLLAMA_NUM_CTX` (default `262144`), which overrides the server's `OLLAMA_CONTEXT_LENGTH`. This default assumes the server already has `OLLAMA_FLASH_ATTENTION=1` and `OLLAMA_KV_CACHE_TYPE=q4_0`. If `ollama ps` shows a CPU/GPU split, use `131072`. Long transcripts are trimmed to fit; `qwen3.5:9b` has a vision projector, so Ollama returns HTTP 400 instead of silently truncating an oversized prompt. Other clients of the same Ollama (e.g. Open WebUI) that request a different `num_ctx` make Ollama reload the model.
+- The Ollama client requests `num_ctx` from `OLLAMA_NUM_CTX` (default `131072`), which overrides the server's `OLLAMA_CONTEXT_LENGTH`. Set `OLLAMA_CONTEXT_LENGTH=131072` on the Ollama server too, so other clients (e.g. Open WebUI) don't reload the model or use a different window. This default assumes the server already has `OLLAMA_FLASH_ATTENTION=1` and `OLLAMA_KV_CACHE_TYPE=q4_0`. 262144 was tried on the 10 GB card and spilled to the CPU. Long transcripts are trimmed to fit; `qwen3.5:9b` has a vision projector, so Ollama returns HTTP 400 instead of silently truncating an oversized prompt.
 - HTTP errors from Ollama show the status and the server's error text (for example, a prompt that exceeds the context window). "Unreachable" is reserved for connection and timeout failures.
 - Run `python3 -m unittest discover -s tests -v` from the repo root to execute the unit tests.
 - `data/earnings.db` is included for convenience; delete it to start fresh.

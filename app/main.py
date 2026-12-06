@@ -58,20 +58,23 @@ def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
 # qwen3.5:9b includes a vision projector; Ollama disables context-shift for
 # projector models and returns HTTP 400 if the prompt exceeds num_ctx.
 #
-# Default 262144 (the model maximum). This is sized for the homelab Ollama
-# server, which already runs OLLAMA_FLASH_ATTENTION=1 and
-# OLLAMA_KV_CACHE_TYPE=q4_0. This app does not start Ollama.
+# Default 131072. This is sized for the homelab Ollama server, which already
+# runs OLLAMA_FLASH_ATTENTION=1 and OLLAMA_KV_CACHE_TYPE=q4_0. This app does
+# not start Ollama. The model maximum is 262144, but that window was tried
+# on the 10 GB card and spilled to the CPU (heavy CPU use / CPU/GPU split).
 #
 # Measured (GiB = 2^30): 7.4 GiB at num_ctx=49152 with q4_0 KV.
 #   KV/token q4_0 = 2 (K,V) x 8 full-attn layers x 4 KV heads x 256 head_dim
 #                   x 18/32 B = 9,216 B (9 KiB). KV(49152, q4_0) = 0.421875 GiB.
 #   fixed + overhead = 7.4 - 0.421875 = 6.978125 GiB.
-#   KV(262144, q4_0) = 2.25 GiB. Total = 9.228 GiB of ~9.5 GiB usable
-#   (about 0.27 GiB headroom; borderline). If `ollama ps` shows a CPU/GPU
-#   split, drop OLLAMA_NUM_CTX to 131072 (8.103 GiB). Without a quantized
-#   KV cache (f16), 81920 is already ~9.48 GiB; 65536 (~8.98 GiB) is safer.
-# See README for the q4_0 / q8_0 / f16 table.
-DEFAULT_OLLAMA_NUM_CTX = 262144
+#   KV(131072, q4_0) = 1.125 GiB. Total = 8.103 GiB of ~9.5 GiB usable
+#   (~1.4 GiB headroom). KV(262144, q4_0) = 2.25 GiB, total 9.228 GiB,
+#   which looked borderline on paper and did spill in practice.
+#   Without a quantized KV cache (f16), 81920 is already ~9.48 GiB;
+#   65536 (~8.98 GiB) is safer. See README for the q4_0 / q8_0 / f16 table.
+# The Ollama server's OLLAMA_CONTEXT_LENGTH should also be 131072 so other
+# clients don't reload the model or use a different window.
+DEFAULT_OLLAMA_NUM_CTX = 131072
 OLLAMA_NUM_CTX = _env_int("OLLAMA_NUM_CTX", DEFAULT_OLLAMA_NUM_CTX, minimum=512)
 # HTTP timeout for /api/chat (and the vLLM fallback). 300s is tight for a
 # prompt near 260k tokens: estimated prefill on a 10 GB RTX 3080 for this
@@ -999,11 +1002,12 @@ async def summarize_with_llm(
     # Size the transcript to the active context window: (num_ctx - 2048) * 3
     # chars. 3 chars/token is a pessimistic estimate (English is ~4), and the
     # 2048 reserved tokens cover the system prompt, chat template and the
-    # generated summary. At the default 262144 this is 780,288 chars, so a
-    # typical 50k-char call is sent whole. A prompt at that cap (~260k tokens)
-    # can take several minutes to prefill on a 10 GB GPU; the HTTP timeout
-    # defaults to 600s (OLLAMA_TIMEOUT_S). On qwen3.5:9b (vision projector,
-    # no context-shift) an oversized prompt makes Ollama return HTTP 400.
+    # generated summary. At the default 131072 this is 387,072 chars, so a
+    # typical 50k-char call is sent whole. A prompt at that cap (~129k tokens)
+    # can still take a couple of minutes to prefill on a 10 GB GPU; the HTTP
+    # timeout defaults to 600s (OLLAMA_TIMEOUT_S). On qwen3.5:9b (vision
+    # projector, no context-shift) an oversized prompt makes Ollama return
+    # HTTP 400.
     max_chars = transcript_char_budget(OLLAMA_NUM_CTX if USE_OLLAMA else 16384)
     trimmed_text = trim_transcript(raw_text, max_chars)
     if len(raw_text) > max_chars:

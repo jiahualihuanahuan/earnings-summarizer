@@ -42,7 +42,7 @@ class EnvIntTests(unittest.TestCase):
             os.environ.pop("TEST_NUM_CTX_UNSET", None)
             self.assertEqual(
                 _env_int("TEST_NUM_CTX_UNSET", DEFAULT_OLLAMA_NUM_CTX, minimum=512),
-                262144,
+                131072,
             )
 
     def test_rejects_non_integer(self):
@@ -79,8 +79,8 @@ class DefaultContextTests(unittest.TestCase):
     PROJECTOR = 921_704_832
     RECURRENT = 24 * (3 * 8192 + 128 * 128 * 32) * 4
 
-    def test_default_is_262144_and_timeout_is_600(self):
-        self.assertEqual(DEFAULT_OLLAMA_NUM_CTX, 262144)
+    def test_default_is_131072_and_timeout_is_600(self):
+        self.assertEqual(DEFAULT_OLLAMA_NUM_CTX, 131072)
         self.assertEqual(DEFAULT_OLLAMA_TIMEOUT_S, 600)
 
     def test_kv_and_state_constants(self):
@@ -93,33 +93,34 @@ class DefaultContextTests(unittest.TestCase):
         # KV(49152, q4_0) is ~0.42 GiB, as estimated.
         self.assertAlmostEqual(49152 * self.KV_PER_TOKEN_Q4_0 / self.GIB, 0.421875, places=9)
 
-    def test_q4_0_default_is_borderline_and_128k_fallback_fits(self):
+    def test_q4_0_default_fits_and_256k_is_tight(self):
         def total(num_ctx, kv_per_token):
             return self.FIXED_PLUS_OVERHEAD + num_ctx * kv_per_token
 
         default_q4 = total(DEFAULT_OLLAMA_NUM_CTX, self.KV_PER_TOKEN_Q4_0)
-        fallback_q4 = total(131072, self.KV_PER_TOKEN_Q4_0)
+        max_q4 = total(262144, self.KV_PER_TOKEN_Q4_0)
         q8_128k = total(131072, self.KV_PER_TOKEN_Q8_0)
         f16_81920 = total(81920, self.KV_PER_TOKEN_F16)
         f16_65536 = total(65536, self.KV_PER_TOKEN_F16)
 
-        self.assertAlmostEqual(default_q4 / self.GIB, 9.228125, places=9)
-        self.assertAlmostEqual(fallback_q4 / self.GIB, 8.103125, places=9)
+        self.assertAlmostEqual(default_q4 / self.GIB, 8.103125, places=9)
+        self.assertAlmostEqual(max_q4 / self.GIB, 9.228125, places=9)
         self.assertAlmostEqual(q8_128k / self.GIB, 9.103125, places=9)
         self.assertAlmostEqual(f16_81920 / self.GIB, 9.478125, places=9)
         self.assertAlmostEqual(f16_65536 / self.GIB, 8.978125, places=9)
 
-        # 256k q4_0 is borderline: under 9.5 GiB usable but under 0.5 GiB headroom.
-        self.assertLess(default_q4, self.USABLE)
-        self.assertLess(self.USABLE - default_q4, 0.5 * self.GIB)
-        # 128k q4_0 is the comfortable fallback.
-        self.assertGreaterEqual(self.USABLE - fallback_q4, 0.5 * self.GIB)
+        # 128k q4_0 (the default) has more than 0.5 GiB headroom.
+        self.assertGreaterEqual(self.USABLE - default_q4, 0.5 * self.GIB)
+        # 256k q4_0 is under 9.5 GiB on paper but under 0.5 GiB headroom
+        # (and spilled to the CPU on the 10 GB card).
+        self.assertLess(max_q4, self.USABLE)
+        self.assertLess(self.USABLE - max_q4, 0.5 * self.GIB)
         # f16 at 81920 is tighter than 256k q4_0; 65536 has more than 0.5 GiB.
         self.assertLess(self.USABLE - f16_81920, 0.5 * self.GIB)
         self.assertGreaterEqual(self.USABLE - f16_65536, 0.5 * self.GIB)
 
     def test_default_trim_budget(self):
-        self.assertEqual(transcript_char_budget(DEFAULT_OLLAMA_NUM_CTX), 780_288)
+        self.assertEqual(transcript_char_budget(DEFAULT_OLLAMA_NUM_CTX), 387_072)
 
     def test_typical_49k_transcript_not_trimmed_at_default(self):
         raw = "A" * 49242

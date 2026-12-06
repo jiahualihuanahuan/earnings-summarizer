@@ -13,12 +13,13 @@ services:
       - OLLAMA_MODEL=qwen3.5:9b
       # Qwen thinking is off by default for faster summaries. Set true to re-enable.
       - OLLAMA_THINK=false
-      # Context window for /api/chat. 262144 is the model max and assumes the
-      # *Ollama server* (this compose file does not run Ollama) already has
-      # OLLAMA_FLASH_ATTENTION=1 and OLLAMA_KV_CACHE_TYPE=q4_0. If `ollama ps`
-      # shows a CPU/GPU split, set 131072. For an f16 KV cache, use 65536
-      # (safer) or at most 81920.
-      - OLLAMA_NUM_CTX=262144
+      # Context window for /api/chat. 131072 (~8.1 GiB at q4_0) is the default
+      # after 262144 spilled to the CPU on the 10 GB card. The *Ollama server*
+      # (this compose file does not run Ollama) already has
+      # OLLAMA_FLASH_ATTENTION=1 and OLLAMA_KV_CACHE_TYPE=q4_0. Set the
+      # server's OLLAMA_CONTEXT_LENGTH=131072 too. For an f16 KV cache, use
+      # 65536 (safer) or at most 81920.
+      - OLLAMA_NUM_CTX=131072
       # HTTP timeout for /api/chat (seconds). See README for the prefill estimate.
       - OLLAMA_TIMEOUT_S=600
       - SYNC_INTERVAL_HOURS=1
