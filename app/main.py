@@ -54,12 +54,25 @@ def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
     return value
 
 
-# Context window sent as options.num_ctx on /api/chat. Default 8192 matches the
-# documented OLLAMA_CONTEXT_LENGTH on the server. Request-level num_ctx can be
-# raised (see OLLAMA_NUM_CTX) without changing the server env, but uses more VRAM.
+# Context window sent as options.num_ctx on /api/chat (env: OLLAMA_NUM_CTX).
 # qwen3.5:9b includes a vision projector; Ollama disables context-shift for
 # projector models and returns HTTP 400 if the prompt exceeds num_ctx.
-OLLAMA_NUM_CTX = _env_int("OLLAMA_NUM_CTX", 8192, minimum=512)
+#
+# Default 49152 = the largest "round" window at which qwen3.5:9b (Ollama Q4_K_M
+# build) stays fully on a 10 GB GPU (RTX 3080) with ~0.85 GiB headroom, f16 KV.
+# Budget (GiB = 2^30 bytes):
+#   weights 5.243 (5,629,109,120 B) + vision projector 0.858 (921,704,832 B)
+#   + recurrent state 0.049 (24 linear-attn layers, fixed, f32)
+#   + compute graph ~1.0 (estimate) + KV cache 1.500 (49152 tok x 32 KiB/tok)
+#   = 8.65 GiB of ~9.5 GiB usable on a "10 GB" card.
+# KV/token = 2 (K,V) x 8 full-attention layers x 4 KV heads x 256 head_dim
+#            x 2 B (f16) = 32 KiB. Only 8 of 32 layers keep a KV cache (the other
+#            24 are Gated DeltaNet), which is why the window can be this large.
+# 65536 would need 9.15 GiB (only ~0.35 GiB headroom) - too tight on a shared
+# GPU; the model's maximum is 262144. If `ollama ps` shows a CPU/GPU split,
+# lower this (32768 is the next step down). See README for the full derivation.
+DEFAULT_OLLAMA_NUM_CTX = 49152
+OLLAMA_NUM_CTX = _env_int("OLLAMA_NUM_CTX", DEFAULT_OLLAMA_NUM_CTX, minimum=512)
 # Optional vLLM / OpenAI-compatible backend (used when USE_OLLAMA=false)
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "http://192.168.86.35:8001/v1").rstrip("/")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
@@ -976,9 +989,12 @@ async def summarize_with_llm(
 ) -> dict:
     model = await resolve_model(model_override)
 
-    # Size the transcript to the active context window. A fixed 42,000-char
-    # cap (~10k+ tokens) overflows the default 8192 num_ctx and, on
-    # qwen3.5:9b (vision projector, no context-shift), Ollama returns 400.
+    # Size the transcript to the active context window: (num_ctx - 2048) * 3
+    # chars. 3 chars/token is a pessimistic estimate (English is ~4), and the
+    # 2048 reserved tokens cover the system prompt, chat template and the
+    # generated summary. At the default 49152 this is 141,312 chars (a typical
+    # 50k-char call is sent whole). On qwen3.5:9b (vision projector, no
+    # context-shift) an oversized prompt makes Ollama return HTTP 400.
     max_chars = transcript_char_budget(OLLAMA_NUM_CTX if USE_OLLAMA else 16384)
     trimmed_text = trim_transcript(raw_text, max_chars)
     if len(raw_text) > max_chars:

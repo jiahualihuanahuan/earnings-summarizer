@@ -7,14 +7,15 @@ services:
     environment:
       # Default: Ollama on the homelab. From inside Docker, use the host LAN IP
       # (192.168.86.35), not localhost. Ollama must listen on 0.0.0.0, e.g.:
-      #   OLLAMA_HOST=0.0.0.0 OLLAMA_CONTEXT_LENGTH=8192 ollama serve
+      #   OLLAMA_HOST=0.0.0.0 ollama serve
       - USE_OLLAMA=true
       - OLLAMA_BASE_URL=http://192.168.86.35:11434
       - OLLAMA_MODEL=qwen3.5:9b
       # Qwen thinking is off by default for faster summaries. Set true to re-enable.
       - OLLAMA_THINK=false
-      # Context window for /api/chat. Raise to send more of a long transcript (uses more VRAM).
-      - OLLAMA_NUM_CTX=8192
+      # Context window for /api/chat. 49152 keeps qwen3.5:9b 100% on a 10 GB GPU
+      # (~8.65 GiB incl. KV cache). If `ollama ps` shows a CPU/GPU split, use 32768.
+      - OLLAMA_NUM_CTX=49152
       - SYNC_INTERVAL_HOURS=1
       - DATABASE_PATH=/app/data/earnings.db
       # Alternative: switch back to vLLM (OpenAI-compatible) by setting

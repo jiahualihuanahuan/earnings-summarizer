@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 
 from app.main import (
+    DEFAULT_OLLAMA_NUM_CTX,
     LLMRequestError,
     LLMUnreachableError,
     _env_int,
@@ -38,7 +39,10 @@ class EnvIntTests(unittest.TestCase):
             import os
 
             os.environ.pop("TEST_NUM_CTX_UNSET", None)
-            self.assertEqual(_env_int("TEST_NUM_CTX_UNSET", 8192, minimum=512), 8192)
+            self.assertEqual(
+                _env_int("TEST_NUM_CTX_UNSET", DEFAULT_OLLAMA_NUM_CTX, minimum=512),
+                49152,
+            )
 
     def test_rejects_non_integer(self):
         with patch.dict("os.environ", {"TEST_NUM_CTX_BAD": "eight"}):
@@ -51,6 +55,54 @@ class EnvIntTests(unittest.TestCase):
             with self.assertRaises(ValueError) as ctx:
                 _env_int("TEST_NUM_CTX_LOW", 8192, minimum=512)
         self.assertIn("must be >= 512", str(ctx.exception))
+
+
+class DefaultContextTests(unittest.TestCase):
+    """The default window is sized from qwen3.5:9b's real memory footprint."""
+
+    GIB = 2**30
+    WEIGHTS = 5_629_109_120  # registry manifest, model layer
+    PROJECTOR = 921_704_832  # registry manifest, projector layer
+    # 24 linear-attn layers x (conv 3x8192 + delta 128x128x32) float32
+    RECURRENT = 24 * (3 * 8192 + 128 * 128 * 32) * 4
+    # 2 (K,V) x 8 full-attention layers x 4 KV heads x 256 head_dim x 2 B (f16)
+    KV_PER_TOKEN = 2 * 8 * 4 * 256 * 2
+    COMPUTE_GRAPH = 1 * GIB  # estimate (0.5-1 GiB)
+    USABLE = 9.5 * GIB  # "10 GB" card after driver/CUDA context
+
+    def test_default_is_49152(self):
+        self.assertEqual(DEFAULT_OLLAMA_NUM_CTX, 49152)
+
+    def test_kv_and_state_constants(self):
+        self.assertEqual(self.KV_PER_TOKEN, 32768)
+        self.assertEqual(self.RECURRENT, 52_690_944)
+
+    def test_default_fits_10gb_with_headroom_and_next_step_does_not(self):
+        def total(num_ctx):
+            return (
+                self.WEIGHTS + self.PROJECTOR + self.RECURRENT
+                + self.COMPUTE_GRAPH + num_ctx * self.KV_PER_TOKEN
+            )
+
+        headroom = self.USABLE - total(DEFAULT_OLLAMA_NUM_CTX)
+        self.assertGreaterEqual(headroom, 0.5 * self.GIB)
+        # 65536 leaves less than the 0.5 GiB minimum headroom.
+        self.assertLess(self.USABLE - total(65536), 0.5 * self.GIB)
+
+    def test_default_trim_budget(self):
+        self.assertEqual(transcript_char_budget(DEFAULT_OLLAMA_NUM_CTX), 141_312)
+
+    def test_typical_49k_transcript_not_trimmed_at_default(self):
+        raw = "A" * 49242
+        budget = transcript_char_budget(DEFAULT_OLLAMA_NUM_CTX)
+        self.assertEqual(trim_transcript(raw, budget), raw)
+
+    def test_worst_case_prompt_fits_in_default_window(self):
+        # At the pessimistic 3 chars/token, trimmed text + 2048 reserve == num_ctx.
+        budget = transcript_char_budget(DEFAULT_OLLAMA_NUM_CTX)
+        self.assertLessEqual(budget / 3 + 2048, DEFAULT_OLLAMA_NUM_CTX)
+        trimmed = trim_transcript("B" * 300_000, budget)
+        self.assertLessEqual(len(trimmed), budget)
 
 
 class TranscriptTrimTests(unittest.TestCase):

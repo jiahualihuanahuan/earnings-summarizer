@@ -22,7 +22,7 @@ Pulls recent earnings call transcripts from multiple sources (Seeking Alpha, Ben
   - Ollama must listen on `0.0.0.0` (not just localhost) so Docker containers on the LAN can reach it
   - Start example:
     ```bash
-    OLLAMA_HOST=0.0.0.0 OLLAMA_CONTEXT_LENGTH=8192 ollama serve
+    OLLAMA_HOST=0.0.0.0 ollama serve
     ollama pull qwen3.5:9b
     ```
   - From inside Docker, use the host LAN IP `192.168.86.35`, not `localhost`
@@ -86,7 +86,7 @@ Environment variables (see `.env.example`):
 | `OLLAMA_BASE_URL` | `http://192.168.86.35:11434` | Ollama server URL (native `/api/chat` and `/api/tags`; no `/v1` suffix) |
 | `OLLAMA_MODEL` | `qwen3.5:9b` | Ollama model name for summarization |
 | `OLLAMA_THINK` | `false` | When `false`, the Ollama request sends `think: false` to skip Qwen thinking for faster summaries |
-| `OLLAMA_NUM_CTX` | `8192` | Context window sent as `options.num_ctx`. The transcript is trimmed (head + tail) to fit this window. Raise it (e.g. `16384` or `32768`) to include more of a long call; this uses more VRAM. Request-level `num_ctx` overrides the server's `OLLAMA_CONTEXT_LENGTH` default |
+| `OLLAMA_NUM_CTX` | `49152` | Context window sent as `options.num_ctx`. Sized so `qwen3.5:9b` stays 100% on a 10 GB GPU (see "Context window sizing"). The transcript is trimmed (head + tail) to `(num_ctx - 2048) * 3` chars = 141,312 at the default. Lower to `32768` if `ollama ps` shows a CPU/GPU split; the model maximum is 262144 |
 | `LLM_BASE_URL` | `http://192.168.86.35:8001/v1` | Base URL of the OpenAI-compatible vLLM server (used only when `USE_OLLAMA=false`) |
 | `LLM_API_KEY` | (empty) | Optional API key for vLLM. Leave empty unless the server requires one |
 | `LLM_MODEL` | `qwen3.5-9b` | vLLM served model name (used only when `USE_OLLAMA=false`) |
@@ -94,6 +94,27 @@ Environment variables (see `.env.example`):
 | `DATABASE_PATH` | `/app/data/earnings.db` | SQLite database path |
 | `HF_TOKEN` | (empty) | Optional Hugging Face token (for higher rate limits) |
 | `RECENT_SP500_LIMIT` | `9` | Number of recent S&P 500 calls to keep in the dashboard |
+
+## Context window sizing (`OLLAMA_NUM_CTX`)
+
+Default `49152` for `qwen3.5:9b` on a 10 GB GPU (RTX 3080). Facts (GiB = 2^30 bytes):
+
+| Item | Value | Source |
+|------|-------|--------|
+| Weights (Q4_K_M, GGUF) | 5,629,109,120 B = 5.243 GiB | [registry manifest](https://registry.ollama.ai/v2/library/qwen3.5/manifests/9b) |
+| Vision projector (CLIP, BF16) | 921,704,832 B = 0.858 GiB | same manifest; [library page](https://ollama.com/library/qwen3.5:9b) |
+| Layers / pattern | 32; 3x linear (Gated DeltaNet) then 1x full attention, so 8 full + 24 linear | GGUF header (`qwen35.block_count`, `full_attention_interval=4`); [HF config.json](https://huggingface.co/Qwen/Qwen3.5-9B/blob/main/config.json) |
+| KV heads / head_dim | 4 / 256 (16 query heads) | GGUF `attention.head_count_kv`, `key_length`; HF config |
+| Recurrent state | 24 layers x (3x8192 conv + 128x128x32 delta) f32 = 52,690,944 B = 0.049 GiB, fixed | GGUF `ssm.*`, tensor `ssm_conv1d` [4, 8192]; HF `mamba_ssm_dtype: float32` |
+| KV cache type | f16 unless `OLLAMA_KV_CACHE_TYPE` is set | [Ollama FAQ](https://docs.ollama.com/faq), `envconfig/config.go` |
+| Flash attention | Used automatically when the backend/device supports it | [Ollama FAQ](https://docs.ollama.com/faq) |
+| Parallel requests | `OLLAMA_NUM_PARALLEL` defaults to 1 (KV is allocated for `num_ctx x parallel`) | `server/sched.go` |
+| Max context | 262,144 | GGUF `context_length` |
+
+KV bytes per token = 2 (K,V) x 8 full-attention layers x 4 KV heads x 256 head_dim x 2 B = 32,768 B (32 KiB). KV(49152) = 1.500 GiB.
+
+Budget on a "10 GB" card (about 9.5 GiB usable after driver/CUDA context):
+5.243 + 0.858 + 0.049 + 1.0 (compute graph, estimate) + 1.500 = **8.65 GiB**, leaving about 0.85 GiB headroom. 65536 (2.0 GiB KV) would total 9.15 GiB, which is too tight on a GPU shared with other homelab services. The compute-graph size is an estimate, so verify with `ollama ps` (should show `100% GPU`) and `nvidia-smi`; if it shows a CPU/GPU split, set `OLLAMA_NUM_CTX=32768`.
 
 ## API Endpoints
 
@@ -117,7 +138,7 @@ Environment variables (see `.env.example`):
 
 - Transcript availability depends on source publication speed. Seeking Alpha and Benzinga are typically fastest for large-cap names.
 - Summarization quality depends on the local model and transcript length.
-- The Ollama client requests `num_ctx` from `OLLAMA_NUM_CTX` (default `8192`). This can be higher than the server's `OLLAMA_CONTEXT_LENGTH` default, but a larger window uses more VRAM. Long transcripts are trimmed to fit; `qwen3.5:9b` has a vision projector, so Ollama returns HTTP 400 instead of silently truncating an oversized prompt.
+- The Ollama client requests `num_ctx` from `OLLAMA_NUM_CTX` (default `49152`), which overrides the server's `OLLAMA_CONTEXT_LENGTH`. Long transcripts are trimmed to fit; `qwen3.5:9b` has a vision projector, so Ollama returns HTTP 400 instead of silently truncating an oversized prompt. Other clients of the same Ollama (e.g. Open WebUI) that request a different `num_ctx` make Ollama reload the model.
 - HTTP errors from Ollama show the status and the server's error text (for example, a prompt that exceeds the context window). "Unreachable" is reserved for connection and timeout failures.
 - Run `python3 -m unittest discover -s tests -v` from the repo root to execute the unit tests.
 - `data/earnings.db` is included for convenience; delete it to start fresh.
