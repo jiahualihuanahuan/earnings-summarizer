@@ -13,6 +13,7 @@ import httpx
 
 from app.main import (
     DEFAULT_OLLAMA_NUM_CTX,
+    DEFAULT_OLLAMA_TIMEOUT_S,
     LLMRequestError,
     LLMUnreachableError,
     _env_int,
@@ -41,7 +42,7 @@ class EnvIntTests(unittest.TestCase):
             os.environ.pop("TEST_NUM_CTX_UNSET", None)
             self.assertEqual(
                 _env_int("TEST_NUM_CTX_UNSET", DEFAULT_OLLAMA_NUM_CTX, minimum=512),
-                49152,
+                262144,
             )
 
     def test_rejects_non_integer(self):
@@ -58,39 +59,67 @@ class EnvIntTests(unittest.TestCase):
 
 
 class DefaultContextTests(unittest.TestCase):
-    """The default window is sized from qwen3.5:9b's real memory footprint."""
+    """Default window is sized from the 7.4 GiB measurement at 49152 with q4_0 KV."""
 
     GIB = 2**30
-    WEIGHTS = 5_629_109_120  # registry manifest, model layer
-    PROJECTOR = 921_704_832  # registry manifest, projector layer
-    # 24 linear-attn layers x (conv 3x8192 + delta 128x128x32) float32
-    RECURRENT = 24 * (3 * 8192 + 128 * 128 * 32) * 4
-    # 2 (K,V) x 8 full-attention layers x 4 KV heads x 256 head_dim x 2 B (f16)
-    KV_PER_TOKEN = 2 * 8 * 4 * 256 * 2
-    COMPUTE_GRAPH = 1 * GIB  # estimate (0.5-1 GiB)
+    # Jenny's measured VRAM at num_ctx=49152 with q4_0 KV, treated as GiB
+    # (nvidia-smi / ollama ps figures are usually binary).
+    MEASURED_AT_49152 = 7.4 * GIB
+    # 2 (K,V) x 8 full-attention layers x 4 KV heads x 256 head_dim
+    ELEMS_PER_TOKEN = 2 * 8 * 4 * 256
+    KV_PER_TOKEN_F16 = ELEMS_PER_TOKEN * 2
+    # q8_0: 34 bytes / 32 values (comparison only)
+    KV_PER_TOKEN_Q8_0 = ELEMS_PER_TOKEN * 34 // 32
+    # q4_0: 18 bytes / 32 values (homelab server)
+    KV_PER_TOKEN_Q4_0 = ELEMS_PER_TOKEN * 18 // 32
+    FIXED_PLUS_OVERHEAD = MEASURED_AT_49152 - 49152 * KV_PER_TOKEN_Q4_0
     USABLE = 9.5 * GIB  # "10 GB" card after driver/CUDA context
+    # On-disk weights + projector + recurrent, used as a cross-check
+    WEIGHTS = 5_629_109_120
+    PROJECTOR = 921_704_832
+    RECURRENT = 24 * (3 * 8192 + 128 * 128 * 32) * 4
 
-    def test_default_is_49152(self):
-        self.assertEqual(DEFAULT_OLLAMA_NUM_CTX, 49152)
+    def test_default_is_262144_and_timeout_is_600(self):
+        self.assertEqual(DEFAULT_OLLAMA_NUM_CTX, 262144)
+        self.assertEqual(DEFAULT_OLLAMA_TIMEOUT_S, 600)
 
     def test_kv_and_state_constants(self):
-        self.assertEqual(self.KV_PER_TOKEN, 32768)
+        self.assertEqual(self.ELEMS_PER_TOKEN, 16384)
+        self.assertEqual(self.KV_PER_TOKEN_F16, 32768)
+        self.assertEqual(self.KV_PER_TOKEN_Q8_0, 17408)
+        self.assertEqual(self.KV_PER_TOKEN_Q4_0, 9216)
         self.assertEqual(self.RECURRENT, 52_690_944)
+        self.assertAlmostEqual(self.FIXED_PLUS_OVERHEAD / self.GIB, 6.978125, places=9)
+        # KV(49152, q4_0) is ~0.42 GiB, as estimated.
+        self.assertAlmostEqual(49152 * self.KV_PER_TOKEN_Q4_0 / self.GIB, 0.421875, places=9)
 
-    def test_default_fits_10gb_with_headroom_and_next_step_does_not(self):
-        def total(num_ctx):
-            return (
-                self.WEIGHTS + self.PROJECTOR + self.RECURRENT
-                + self.COMPUTE_GRAPH + num_ctx * self.KV_PER_TOKEN
-            )
+    def test_q4_0_default_is_borderline_and_128k_fallback_fits(self):
+        def total(num_ctx, kv_per_token):
+            return self.FIXED_PLUS_OVERHEAD + num_ctx * kv_per_token
 
-        headroom = self.USABLE - total(DEFAULT_OLLAMA_NUM_CTX)
-        self.assertGreaterEqual(headroom, 0.5 * self.GIB)
-        # 65536 leaves less than the 0.5 GiB minimum headroom.
-        self.assertLess(self.USABLE - total(65536), 0.5 * self.GIB)
+        default_q4 = total(DEFAULT_OLLAMA_NUM_CTX, self.KV_PER_TOKEN_Q4_0)
+        fallback_q4 = total(131072, self.KV_PER_TOKEN_Q4_0)
+        q8_128k = total(131072, self.KV_PER_TOKEN_Q8_0)
+        f16_81920 = total(81920, self.KV_PER_TOKEN_F16)
+        f16_65536 = total(65536, self.KV_PER_TOKEN_F16)
+
+        self.assertAlmostEqual(default_q4 / self.GIB, 9.228125, places=9)
+        self.assertAlmostEqual(fallback_q4 / self.GIB, 8.103125, places=9)
+        self.assertAlmostEqual(q8_128k / self.GIB, 9.103125, places=9)
+        self.assertAlmostEqual(f16_81920 / self.GIB, 9.478125, places=9)
+        self.assertAlmostEqual(f16_65536 / self.GIB, 8.978125, places=9)
+
+        # 256k q4_0 is borderline: under 9.5 GiB usable but under 0.5 GiB headroom.
+        self.assertLess(default_q4, self.USABLE)
+        self.assertLess(self.USABLE - default_q4, 0.5 * self.GIB)
+        # 128k q4_0 is the comfortable fallback.
+        self.assertGreaterEqual(self.USABLE - fallback_q4, 0.5 * self.GIB)
+        # f16 at 81920 is tighter than 256k q4_0; 65536 has more than 0.5 GiB.
+        self.assertLess(self.USABLE - f16_81920, 0.5 * self.GIB)
+        self.assertGreaterEqual(self.USABLE - f16_65536, 0.5 * self.GIB)
 
     def test_default_trim_budget(self):
-        self.assertEqual(transcript_char_budget(DEFAULT_OLLAMA_NUM_CTX), 141_312)
+        self.assertEqual(transcript_char_budget(DEFAULT_OLLAMA_NUM_CTX), 780_288)
 
     def test_typical_49k_transcript_not_trimmed_at_default(self):
         raw = "A" * 49242
@@ -101,8 +130,9 @@ class DefaultContextTests(unittest.TestCase):
         # At the pessimistic 3 chars/token, trimmed text + 2048 reserve == num_ctx.
         budget = transcript_char_budget(DEFAULT_OLLAMA_NUM_CTX)
         self.assertLessEqual(budget / 3 + 2048, DEFAULT_OLLAMA_NUM_CTX)
-        trimmed = trim_transcript("B" * 300_000, budget)
+        trimmed = trim_transcript("B" * 1_000_000, budget)
         self.assertLessEqual(len(trimmed), budget)
+        self.assertIn("Middle section condensed", trimmed)
 
 
 class TranscriptTrimTests(unittest.TestCase):

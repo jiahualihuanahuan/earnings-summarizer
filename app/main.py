@@ -58,21 +58,28 @@ def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
 # qwen3.5:9b includes a vision projector; Ollama disables context-shift for
 # projector models and returns HTTP 400 if the prompt exceeds num_ctx.
 #
-# Default 49152 = the largest "round" window at which qwen3.5:9b (Ollama Q4_K_M
-# build) stays fully on a 10 GB GPU (RTX 3080) with ~0.85 GiB headroom, f16 KV.
-# Budget (GiB = 2^30 bytes):
-#   weights 5.243 (5,629,109,120 B) + vision projector 0.858 (921,704,832 B)
-#   + recurrent state 0.049 (24 linear-attn layers, fixed, f32)
-#   + compute graph ~1.0 (estimate) + KV cache 1.500 (49152 tok x 32 KiB/tok)
-#   = 8.65 GiB of ~9.5 GiB usable on a "10 GB" card.
-# KV/token = 2 (K,V) x 8 full-attention layers x 4 KV heads x 256 head_dim
-#            x 2 B (f16) = 32 KiB. Only 8 of 32 layers keep a KV cache (the other
-#            24 are Gated DeltaNet), which is why the window can be this large.
-# 65536 would need 9.15 GiB (only ~0.35 GiB headroom) - too tight on a shared
-# GPU; the model's maximum is 262144. If `ollama ps` shows a CPU/GPU split,
-# lower this (32768 is the next step down). See README for the full derivation.
-DEFAULT_OLLAMA_NUM_CTX = 49152
+# Default 262144 (the model maximum). This is sized for the homelab Ollama
+# server, which already runs OLLAMA_FLASH_ATTENTION=1 and
+# OLLAMA_KV_CACHE_TYPE=q4_0. This app does not start Ollama.
+#
+# Measured (GiB = 2^30): 7.4 GiB at num_ctx=49152 with q4_0 KV.
+#   KV/token q4_0 = 2 (K,V) x 8 full-attn layers x 4 KV heads x 256 head_dim
+#                   x 18/32 B = 9,216 B (9 KiB). KV(49152, q4_0) = 0.421875 GiB.
+#   fixed + overhead = 7.4 - 0.421875 = 6.978125 GiB.
+#   KV(262144, q4_0) = 2.25 GiB. Total = 9.228 GiB of ~9.5 GiB usable
+#   (about 0.27 GiB headroom; borderline). If `ollama ps` shows a CPU/GPU
+#   split, drop OLLAMA_NUM_CTX to 131072 (8.103 GiB). Without a quantized
+#   KV cache (f16), 81920 is already ~9.48 GiB; 65536 (~8.98 GiB) is safer.
+# See README for the q4_0 / q8_0 / f16 table.
+DEFAULT_OLLAMA_NUM_CTX = 262144
 OLLAMA_NUM_CTX = _env_int("OLLAMA_NUM_CTX", DEFAULT_OLLAMA_NUM_CTX, minimum=512)
+# HTTP timeout for /api/chat (and the vLLM fallback). 300s is tight for a
+# prompt near 260k tokens: estimated prefill on a 10 GB RTX 3080 for this
+# 9B hybrid model is roughly 800-2000 tok/s (estimate, not measured), so
+# 260k tokens may take ~2-5.5 min plus generation. Default 600s covers the
+# slower end; raise or lower with OLLAMA_TIMEOUT_S if needed.
+DEFAULT_OLLAMA_TIMEOUT_S = 600
+OLLAMA_TIMEOUT_S = _env_int("OLLAMA_TIMEOUT_S", DEFAULT_OLLAMA_TIMEOUT_S, minimum=30)
 # Optional vLLM / OpenAI-compatible backend (used when USE_OLLAMA=false)
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "http://192.168.86.35:8001/v1").rstrip("/")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
@@ -932,7 +939,7 @@ resolve_ollama_model = resolve_model
 
 
 async def call_llm(model: str, messages: list) -> str:
-    async with httpx.AsyncClient(timeout=300.0) as client:
+    async with httpx.AsyncClient(timeout=float(OLLAMA_TIMEOUT_S)) as client:
         try:
             if USE_OLLAMA:
                 payload = {
@@ -992,9 +999,11 @@ async def summarize_with_llm(
     # Size the transcript to the active context window: (num_ctx - 2048) * 3
     # chars. 3 chars/token is a pessimistic estimate (English is ~4), and the
     # 2048 reserved tokens cover the system prompt, chat template and the
-    # generated summary. At the default 49152 this is 141,312 chars (a typical
-    # 50k-char call is sent whole). On qwen3.5:9b (vision projector, no
-    # context-shift) an oversized prompt makes Ollama return HTTP 400.
+    # generated summary. At the default 262144 this is 780,288 chars, so a
+    # typical 50k-char call is sent whole. A prompt at that cap (~260k tokens)
+    # can take several minutes to prefill on a 10 GB GPU; the HTTP timeout
+    # defaults to 600s (OLLAMA_TIMEOUT_S). On qwen3.5:9b (vision projector,
+    # no context-shift) an oversized prompt makes Ollama return HTTP 400.
     max_chars = transcript_char_budget(OLLAMA_NUM_CTX if USE_OLLAMA else 16384)
     trimmed_text = trim_transcript(raw_text, max_chars)
     if len(raw_text) > max_chars:

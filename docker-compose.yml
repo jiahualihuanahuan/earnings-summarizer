@@ -13,9 +13,14 @@ services:
       - OLLAMA_MODEL=qwen3.5:9b
       # Qwen thinking is off by default for faster summaries. Set true to re-enable.
       - OLLAMA_THINK=false
-      # Context window for /api/chat. 49152 keeps qwen3.5:9b 100% on a 10 GB GPU
-      # (~8.65 GiB incl. KV cache). If `ollama ps` shows a CPU/GPU split, use 32768.
-      - OLLAMA_NUM_CTX=49152
+      # Context window for /api/chat. 262144 is the model max and assumes the
+      # *Ollama server* (this compose file does not run Ollama) already has
+      # OLLAMA_FLASH_ATTENTION=1 and OLLAMA_KV_CACHE_TYPE=q4_0. If `ollama ps`
+      # shows a CPU/GPU split, set 131072. For an f16 KV cache, use 65536
+      # (safer) or at most 81920.
+      - OLLAMA_NUM_CTX=262144
+      # HTTP timeout for /api/chat (seconds). See README for the prefill estimate.
+      - OLLAMA_TIMEOUT_S=600
       - SYNC_INTERVAL_HOURS=1
       - DATABASE_PATH=/app/data/earnings.db
       # Alternative: switch back to vLLM (OpenAI-compatible) by setting
