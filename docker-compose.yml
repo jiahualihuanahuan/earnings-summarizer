@@ -13,6 +13,8 @@ services:
       - OLLAMA_MODEL=qwen3.5:9b
       # Qwen thinking is off by default for faster summaries. Set true to re-enable.
       - OLLAMA_THINK=false
+      # Context window for /api/chat. Raise to send more of a long transcript (uses more VRAM).
+      - OLLAMA_NUM_CTX=8192
       - SYNC_INTERVAL_HOURS=1
       - DATABASE_PATH=/app/data/earnings.db
       # Alternative: switch back to vLLM (OpenAI-compatible) by setting

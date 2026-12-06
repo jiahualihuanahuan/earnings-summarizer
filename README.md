@@ -86,6 +86,7 @@ Environment variables (see `.env.example`):
 | `OLLAMA_BASE_URL` | `http://192.168.86.35:11434` | Ollama server URL (native `/api/chat` and `/api/tags`; no `/v1` suffix) |
 | `OLLAMA_MODEL` | `qwen3.5:9b` | Ollama model name for summarization |
 | `OLLAMA_THINK` | `false` | When `false`, the Ollama request sends `think: false` to skip Qwen thinking for faster summaries |
+| `OLLAMA_NUM_CTX` | `8192` | Context window sent as `options.num_ctx`. The transcript is trimmed (head + tail) to fit this window. Raise it (e.g. `16384` or `32768`) to include more of a long call; this uses more VRAM. Request-level `num_ctx` overrides the server's `OLLAMA_CONTEXT_LENGTH` default |
 | `LLM_BASE_URL` | `http://192.168.86.35:8001/v1` | Base URL of the OpenAI-compatible vLLM server (used only when `USE_OLLAMA=false`) |
 | `LLM_API_KEY` | (empty) | Optional API key for vLLM. Leave empty unless the server requires one |
 | `LLM_MODEL` | `qwen3.5-9b` | vLLM served model name (used only when `USE_OLLAMA=false`) |
@@ -116,7 +117,9 @@ Environment variables (see `.env.example`):
 
 - Transcript availability depends on source publication speed. Seeking Alpha and Benzinga are typically fastest for large-cap names.
 - Summarization quality depends on the local model and transcript length.
-- The Ollama client requests `num_ctx: 8192`, which should match `OLLAMA_CONTEXT_LENGTH=8192` on the server.
+- The Ollama client requests `num_ctx` from `OLLAMA_NUM_CTX` (default `8192`). This can be higher than the server's `OLLAMA_CONTEXT_LENGTH` default, but a larger window uses more VRAM. Long transcripts are trimmed to fit; `qwen3.5:9b` has a vision projector, so Ollama returns HTTP 400 instead of silently truncating an oversized prompt.
+- HTTP errors from Ollama show the status and the server's error text (for example, a prompt that exceeds the context window). "Unreachable" is reserved for connection and timeout failures.
+- Run `python3 -m unittest discover -s tests -v` from the repo root to execute the unit tests.
 - `data/earnings.db` is included for convenience; delete it to start fresh.
 
 ## License

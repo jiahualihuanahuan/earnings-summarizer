@@ -38,6 +38,28 @@ DEFAULT_OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen3.5:9b")
 # Disable Qwen thinking mode by default for faster summaries (Ollama "think": false).
 # Set OLLAMA_THINK=true to re-enable. Residual <think> tags are still stripped.
 OLLAMA_THINK = _env_flag("OLLAMA_THINK", "false")
+
+
+def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
+    """Parse an integer environment variable, or raise a clear error."""
+    raw = os.getenv(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer, got {raw!r}") from exc
+    if value < minimum:
+        raise ValueError(f"{name} must be >= {minimum}, got {value}")
+    return value
+
+
+# Context window sent as options.num_ctx on /api/chat. Default 8192 matches the
+# documented OLLAMA_CONTEXT_LENGTH on the server. Request-level num_ctx can be
+# raised (see OLLAMA_NUM_CTX) without changing the server env, but uses more VRAM.
+# qwen3.5:9b includes a vision projector; Ollama disables context-shift for
+# projector models and returns HTTP 400 if the prompt exceeds num_ctx.
+OLLAMA_NUM_CTX = _env_int("OLLAMA_NUM_CTX", 8192, minimum=512)
 # Optional vLLM / OpenAI-compatible backend (used when USE_OLLAMA=false)
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "http://192.168.86.35:8001/v1").rstrip("/")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "").strip()
@@ -756,8 +778,108 @@ def fetch_transcript_from_parquet(
 # ---------------------------------------------------------------------------
 # Local LLM Summarizer (Ollama /api/chat by default; optional vLLM OpenAI-compatible)
 # ---------------------------------------------------------------------------
+# Conservative char/token estimate so the trimmed prompt stays under num_ctx.
+# Typical English is ~4 chars/token; 3 leaves margin for the chat template
+# and denser tokenization. Reserved tokens cover the system prompt, template
+# overhead, and room to generate the summary.
+_CHARS_PER_TOKEN = 3
+_RESERVED_CTX_TOKENS = 2048
+_TRIM_MARKER = "\n\n[... Middle section condensed for context window ...]\n\n"
+
+
+class LLMUnreachableError(Exception):
+    """The LLM server could not be reached (connection, DNS, or timeout)."""
+
+
+class LLMRequestError(Exception):
+    """The LLM server received the request but rejected or failed it."""
+
+    def __init__(self, message: str, status_code: Optional[int] = None):
+        super().__init__(message)
+        self.status_code = status_code
+
+
 def _llm_headers() -> dict:
     return {"Authorization": f"Bearer {LLM_API_KEY}"} if LLM_API_KEY else {}
+
+
+def transcript_char_budget(num_ctx: int) -> int:
+    """Maximum transcript characters that should fit in num_ctx tokens."""
+    usable = max(int(num_ctx) - _RESERVED_CTX_TOKENS, 512)
+    return usable * _CHARS_PER_TOKEN
+
+
+def trim_transcript(raw_text: str, max_chars: int) -> str:
+    """Keep the head and tail of a long transcript so the prompt fits num_ctx."""
+    if len(raw_text) <= max_chars:
+        return raw_text
+    available = max_chars - len(_TRIM_MARKER)
+    if available < 2:
+        return raw_text[:max_chars]
+    half = available // 2
+    return raw_text[:half] + _TRIM_MARKER + raw_text[-half:]
+
+
+def llm_error_text(response: httpx.Response) -> str:
+    """Extract Ollama/vLLM error text from a JSON or plain-text body."""
+    try:
+        data = response.json()
+        if isinstance(data, dict):
+            err = data.get("error")
+            if isinstance(err, str) and err.strip():
+                return err.strip()
+            if isinstance(err, dict):
+                for key in ("message", "msg", "detail"):
+                    if err.get(key):
+                        return str(err[key]).strip()
+            for key in ("message", "detail"):
+                if data.get(key):
+                    return str(data[key]).strip()
+    except (ValueError, json.JSONDecodeError):
+        pass
+    text = (response.text or "").strip()
+    if text:
+        return text[:500]
+    return response.reason_phrase or "unknown error"
+
+
+def format_llm_failure(exc: Exception, raw_text_len: int, llm_url: str) -> dict:
+    """Build the fallback summary payload for a failed LLM call."""
+    if isinstance(exc, LLMUnreachableError):
+        headline = (
+            f"Transcript retrieved ({raw_text_len:,} chars), but local LLM at "
+            f"{llm_url} was unreachable ({exc}). Click Re-Summarize once the "
+            f"LLM server is online."
+        )
+        body = (
+            f"⚠️ **Local LLM Connection Error:** Could not reach `{llm_url}` "
+            f"(`{exc}`).\n\nFull transcript is available in the **Verbatim Transcript** tab."
+        )
+    elif isinstance(exc, LLMRequestError):
+        status = f"HTTP {exc.status_code}" if exc.status_code else "HTTP error"
+        headline = (
+            f"Transcript retrieved ({raw_text_len:,} chars), but the LLM at "
+            f"{llm_url} rejected the request ({status}: {exc}). "
+            f"Click Re-Summarize after adjusting the model or context size."
+        )
+        body = (
+            f"⚠️ **Local LLM Request Error:** `{llm_url}` returned {status}: "
+            f"`{exc}`.\n\nFull transcript is available in the **Verbatim Transcript** tab."
+        )
+    else:
+        headline = (
+            f"Transcript retrieved ({raw_text_len:,} chars), but summarization "
+            f"via {llm_url} failed ({exc})."
+        )
+        body = (
+            f"⚠️ **Local LLM Error:** Could not summarize via `{llm_url}` "
+            f"(`{exc}`).\n\nFull transcript is available in the **Verbatim Transcript** tab."
+        )
+    return {
+        "sentiment": "Neutral",
+        "snippet": headline,
+        "summary_markdown": body,
+    }
 
 
 async def get_available_models() -> List[str]:
@@ -798,22 +920,46 @@ resolve_ollama_model = resolve_model
 
 async def call_llm(model: str, messages: list) -> str:
     async with httpx.AsyncClient(timeout=300.0) as client:
-        if USE_OLLAMA:
-            payload = {
-                "model": model,
-                "messages": messages,
-                "stream": False,
-                "think": OLLAMA_THINK,
-                "options": {"temperature": 0.2, "num_ctx": 8192},
-            }
-            resp = await client.post(f"{OLLAMA_BASE_URL}/api/chat", json=payload)
+        try:
+            if USE_OLLAMA:
+                payload = {
+                    "model": model,
+                    "messages": messages,
+                    "stream": False,
+                    "think": OLLAMA_THINK,
+                    "options": {"temperature": 0.2, "num_ctx": OLLAMA_NUM_CTX},
+                }
+                resp = await client.post(f"{OLLAMA_BASE_URL}/api/chat", json=payload)
+            else:
+                payload = {"model": model, "messages": messages, "temperature": 0.2, "stream": False}
+                resp = await client.post(
+                    f"{LLM_BASE_URL}/chat/completions", json=payload, headers=_llm_headers()
+                )
             resp.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            detail = llm_error_text(exc.response)
+            raise LLMRequestError(
+                detail, status_code=exc.response.status_code
+            ) from exc
+        except httpx.RequestError as exc:
+            # ConnectError, TimeoutException, and other transport failures.
+            raise LLMUnreachableError(f"{type(exc).__name__}: {exc}") from exc
+        except BaseExceptionGroup as exc:
+            # httpx may wrap a transport error in an ExceptionGroup (TaskGroup).
+            request_err = next((e for e in exc.exceptions if isinstance(e, httpx.RequestError)), None)
+            status_err = next((e for e in exc.exceptions if isinstance(e, httpx.HTTPStatusError)), None)
+            if status_err is not None:
+                detail = llm_error_text(status_err.response)
+                raise LLMRequestError(
+                    detail, status_code=status_err.response.status_code
+                ) from exc
+            if request_err is not None:
+                raise LLMUnreachableError(
+                    f"{type(request_err).__name__}: {request_err}"
+                ) from exc
+            raise
+        if USE_OLLAMA:
             return resp.json().get("message", {}).get("content", "") or ""
-        payload = {"model": model, "messages": messages, "temperature": 0.2, "stream": False}
-        resp = await client.post(
-            f"{LLM_BASE_URL}/chat/completions", json=payload, headers=_llm_headers()
-        )
-        resp.raise_for_status()
         choices = resp.json().get("choices") or []
         if not choices:
             return ""
@@ -830,16 +976,18 @@ async def summarize_with_llm(
 ) -> dict:
     model = await resolve_model(model_override)
 
-    max_chars = 42000
+    # Size the transcript to the active context window. A fixed 42,000-char
+    # cap (~10k+ tokens) overflows the default 8192 num_ctx and, on
+    # qwen3.5:9b (vision projector, no context-shift), Ollama returns 400.
+    max_chars = transcript_char_budget(OLLAMA_NUM_CTX if USE_OLLAMA else 16384)
+    trimmed_text = trim_transcript(raw_text, max_chars)
     if len(raw_text) > max_chars:
-        half = max_chars // 2
-        trimmed_text = (
-            raw_text[:half]
-            + "\n\n[... Middle section condensed for context window ...]\n\n"
-            + raw_text[-half:]
+        logger.info(
+            "Trimmed transcript from %s to %s chars for num_ctx=%s",
+            f"{len(raw_text):,}",
+            f"{len(trimmed_text):,}",
+            OLLAMA_NUM_CTX if USE_OLLAMA else "vllm-default",
         )
-    else:
-        trimmed_text = raw_text
 
     system_prompt = (
         "You are a senior equity research analyst. Analyze the provided earnings call transcript "
@@ -911,12 +1059,9 @@ async def summarize_with_llm(
         }
     except Exception as e:
         logger.error(f"LLM summarization error ({ACTIVE_LLM_URL}): {e}")
-        return {
-            "sentiment": "Neutral",
-            "snippet": f"Transcript retrieved ({len(raw_text):,} chars), but local LLM at {ACTIVE_LLM_URL} was unreachable ({e}). Click Re-Summarize once the LLM server is online.",
-            "summary_markdown": f"⚠️ **Local LLM Connection Error:** Could not summarize via `{ACTIVE_LLM_URL}` (`{e}`).\n\nFull transcript is available in the **Verbatim Transcript** tab.",
-            "model_used": model,
-        }
+        payload = format_llm_failure(e, len(raw_text), ACTIVE_LLM_URL)
+        payload["model_used"] = model
+        return payload
 
 
 # ---------------------------------------------------------------------------

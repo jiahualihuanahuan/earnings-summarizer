@@ -1,0 +1,215 @@
+"""Tests for Ollama error handling and transcript trimming."""
+
+from __future__ import annotations
+
+import json
+import socket
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import AsyncMock, patch
+
+import httpx
+
+from app.main import (
+    LLMRequestError,
+    LLMUnreachableError,
+    _env_int,
+    call_llm,
+    format_llm_failure,
+    llm_error_text,
+    summarize_with_llm,
+    transcript_char_budget,
+    trim_transcript,
+)
+
+
+OLLAMA_PROMPT_TOO_LONG = (
+    "the prompt is longer than the context length currently available to the "
+    "model; shorten the prompt, adjust the context length in settings, or use "
+    "a model with a longer context length"
+)
+
+
+class EnvIntTests(unittest.TestCase):
+    def test_default_when_unset(self):
+        with patch.dict("os.environ", {}, clear=False):
+            # Ensure the name is absent.
+            import os
+
+            os.environ.pop("TEST_NUM_CTX_UNSET", None)
+            self.assertEqual(_env_int("TEST_NUM_CTX_UNSET", 8192, minimum=512), 8192)
+
+    def test_rejects_non_integer(self):
+        with patch.dict("os.environ", {"TEST_NUM_CTX_BAD": "eight"}):
+            with self.assertRaises(ValueError) as ctx:
+                _env_int("TEST_NUM_CTX_BAD", 8192, minimum=512)
+        self.assertIn("must be an integer", str(ctx.exception))
+
+    def test_rejects_below_minimum(self):
+        with patch.dict("os.environ", {"TEST_NUM_CTX_LOW": "16"}):
+            with self.assertRaises(ValueError) as ctx:
+                _env_int("TEST_NUM_CTX_LOW", 8192, minimum=512)
+        self.assertIn("must be >= 512", str(ctx.exception))
+
+
+class TranscriptTrimTests(unittest.TestCase):
+    def test_budget_for_default_ctx_is_under_42k(self):
+        budget = transcript_char_budget(8192)
+        # (8192 - 2048) * 3 = 18432
+        self.assertEqual(budget, 18432)
+        self.assertLess(budget, 42000)
+
+    def test_49k_transcript_is_trimmed_within_budget(self):
+        raw = "A" * 49242
+        budget = transcript_char_budget(8192)
+        trimmed = trim_transcript(raw, budget)
+        self.assertLessEqual(len(trimmed), budget)
+        self.assertTrue(trimmed.startswith("A"))
+        self.assertTrue(trimmed.endswith("A"))
+        self.assertIn("Middle section condensed", trimmed)
+
+    def test_short_transcript_unchanged(self):
+        raw = "hello earnings"
+        self.assertEqual(trim_transcript(raw, 18432), raw)
+
+    def test_trim_accounts_for_marker_length(self):
+        raw = "H" * 1000 + "M" * 1000 + "T" * 1000
+        trimmed = trim_transcript(raw, 200)
+        self.assertLessEqual(len(trimmed), 200)
+        self.assertIn("Middle section condensed", trimmed)
+
+
+class LlmErrorTextTests(unittest.TestCase):
+    def test_parses_ollama_error_object(self):
+        resp = httpx.Response(
+            400,
+            json={"error": OLLAMA_PROMPT_TOO_LONG},
+            request=httpx.Request("POST", "http://127.0.0.1:11434/api/chat"),
+        )
+        self.assertEqual(llm_error_text(resp), OLLAMA_PROMPT_TOO_LONG)
+
+    def test_falls_back_to_plain_text(self):
+        resp = httpx.Response(
+            400,
+            text="plain failure",
+            request=httpx.Request("POST", "http://127.0.0.1:11434/api/chat"),
+        )
+        self.assertEqual(llm_error_text(resp), "plain failure")
+
+
+class FormatFailureTests(unittest.TestCase):
+    def test_http_error_is_not_called_unreachable(self):
+        exc = LLMRequestError(OLLAMA_PROMPT_TOO_LONG, status_code=400)
+        payload = format_llm_failure(exc, 49242, "http://llm.example:11434")
+        self.assertNotIn("unreachable", payload["snippet"].lower())
+        self.assertIn("HTTP 400", payload["snippet"])
+        self.assertIn(OLLAMA_PROMPT_TOO_LONG, payload["snippet"])
+        self.assertIn("HTTP 400", payload["summary_markdown"])
+
+    def test_connection_error_is_unreachable(self):
+        exc = LLMUnreachableError("ConnectError: all connection attempts failed")
+        payload = format_llm_failure(exc, 100, "http://llm.example:11434")
+        self.assertIn("was unreachable", payload["snippet"])
+        self.assertIn("Connection Error", payload["summary_markdown"])
+
+
+class _OllamaHandler(BaseHTTPRequestHandler):
+    """Minimal mock of Ollama /api/chat."""
+
+    status = 400
+    body = b'{"error":"placeholder"}'
+    last_payload = None
+
+    def log_message(self, format, *args):  # noqa: A003
+        return
+
+    def do_POST(self):  # noqa: N802
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length)
+        try:
+            type(self).last_payload = json.loads(raw.decode("utf-8"))
+        except json.JSONDecodeError:
+            type(self).last_payload = raw
+        self.send_response(self.status)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(self.body)
+
+
+class CallLlmHttpTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        _OllamaHandler.status = 400
+        _OllamaHandler.body = json.dumps({"error": OLLAMA_PROMPT_TOO_LONG}).encode()
+        _OllamaHandler.last_payload = None
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), _OllamaHandler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        host, port = self.server.server_address
+        self.base_url = f"http://{host}:{port}"
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+    async def test_400_raises_request_error_with_ollama_text(self):
+        with patch("app.main.USE_OLLAMA", True), patch(
+            "app.main.OLLAMA_BASE_URL", self.base_url
+        ), patch("app.main.OLLAMA_NUM_CTX", 8192):
+            with self.assertRaises(LLMRequestError) as ctx:
+                await call_llm(
+                    "qwen3.5:9b",
+                    [
+                        {"role": "system", "content": "sys"},
+                        {"role": "user", "content": "A" * 100},
+                    ],
+                )
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertEqual(str(ctx.exception), OLLAMA_PROMPT_TOO_LONG)
+        payload = _OllamaHandler.last_payload
+        self.assertIsInstance(payload, dict)
+        self.assertEqual(payload["model"], "qwen3.5:9b")
+        self.assertEqual(payload["options"]["num_ctx"], 8192)
+        self.assertIn("think", payload)
+        self.assertFalse(payload["think"])
+
+    async def test_summarize_shows_status_and_error_not_unreachable(self):
+        with patch("app.main.USE_OLLAMA", True), patch(
+            "app.main.OLLAMA_BASE_URL", self.base_url
+        ), patch("app.main.OLLAMA_NUM_CTX", 8192), patch(
+            "app.main.resolve_model", new=AsyncMock(return_value="qwen3.5:9b")
+        ):
+            result = await summarize_with_llm(
+                "Example Corp", "EXAM", 2026, 3, "A" * 49242
+            )
+        self.assertEqual(result["sentiment"], "Neutral")
+        self.assertIn("HTTP 400", result["snippet"])
+        self.assertIn(OLLAMA_PROMPT_TOO_LONG, result["snippet"])
+        self.assertNotIn("unreachable", result["snippet"].lower())
+        self.assertEqual(result["model_used"], "qwen3.5:9b")
+        # The 49k transcript must have been trimmed before the request.
+        sent = _OllamaHandler.last_payload
+        user = sent["messages"][1]["content"]
+        self.assertLess(len(user), 49242)
+        self.assertIn("Middle section condensed", user)
+
+    async def test_connection_failure_is_unreachable(self):
+        # Open and immediately close a port so the URL is valid and nothing is listening.
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        closed_port = probe.getsockname()[1]
+        probe.close()
+        closed = f"http://127.0.0.1:{closed_port}"
+        with patch("app.main.USE_OLLAMA", True), patch(
+            "app.main.OLLAMA_BASE_URL", closed
+        ), patch("app.main.ACTIVE_LLM_URL", closed), patch(
+            "app.main.resolve_model", new=AsyncMock(return_value="qwen3.5:9b")
+        ):
+            result = await summarize_with_llm("Example Corp", "EXAM", 2026, 3, "short")
+        self.assertIn("was unreachable", result["snippet"])
+        self.assertNotIn("rejected the request", result["snippet"])
+
+
+if __name__ == "__main__":
+    unittest.main()
